@@ -49,9 +49,13 @@ double disk usage; the only unrecoverable case is the server being gone
 for good mid-stream, where you restart the stream (exactly the bsdtar
 behaviour you have today, minus the deaths from transient drops).
 
-`stream` mode needs `bsdtar` or `tar` on PATH (Linux: normally present;
-Windows 10+: `tar.exe` ships with the OS). ZIP mode is fully
-self-contained in the single binary.
+`stream` mode prefers `bsdtar`/`tar` on PATH (Linux: normally present;
+Windows 10+: `tar.exe` ships with the OS). The Windows build also links
+libarchive statically (`third_party/libarchive/`, built from the official
+v3.8.11 source by `scripts/build-libarchive-windows.sh`): when no system
+bsdtar exists, RAR/7z streams are unpacked in-process with no external
+tool and no temp files. ZIP mode is fully self-contained on every
+platform.
 
 ## Limitations (deliberate, reported loudly)
 

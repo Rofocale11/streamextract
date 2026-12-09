@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1024 * 1024;
 
+#[cfg(embedded_libarchive)]
+mod embedded;
+
 #[derive(Clone, Debug)]
 struct Opts {
     url: String,
@@ -79,9 +82,11 @@ OPTIONS (all optional -- the defaults below are already sensible):
         zip     For .zip files. Fastest, and if it stops, it resumes
                 file-by-file. Needs nothing else installed.
         stream  For .rar / .7z / .tar files. Also extracts straight
-                to disk (no double space), but needs the free tool
-                "bsdtar" or "tar" installed (already on Linux;
-                Windows 10+ includes tar). Keeps some data in RAM.
+                to disk (no double space). Uses the free tool
+                "bsdtar" or "tar" if installed (already on Linux;
+                Windows 10+ includes tar). The Windows build also
+                has an unpacker built in for .rar/.7z, so it works
+                with nothing else installed. Keeps some data in RAM.
         download
                 Old way: saves the whole archive file first, then
                 unpacks it, then deletes it. Needs free space for
@@ -1244,6 +1249,23 @@ fn run_stream(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
     // the seekable temp file.
     let magic = peek_magic(agent, &opts.url, total, opts.retries);
     if (is_rar_magic(&magic) || is_7z_magic(&magic)) && !on_path("bsdtar") {
+        #[cfg(embedded_libarchive)]
+        {
+            eprintln!("note: no system bsdtar found; using built-in libarchive unpacker");
+            let counter0 = std::sync::Arc::new(AtomicU64::new(0));
+            match embedded::run_embedded_stream(agent, opts, total, &counter0) {
+                Ok(()) => {
+                    println!(
+                        "streamed {:.2} GiB archive (built-in unpacker)",
+                        counter0.load(Ordering::Relaxed) as f64 / 1073741824.0
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("built-in unpacker failed: {e}; falling back to external tools")
+                }
+            }
+        }
         if on_path("7z") {
             eprintln!(
                 "note: this needs bsdtar (or 7-Zip) to stream; 7-Zip found,                  switching to download mode (archive saved to a temp file first, then extracted)"
