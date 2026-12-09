@@ -20,4 +20,10 @@ fn main() {
             }
         }
     }
+    // GUI (src/gui.rs)Win32 libraries on Windows targets.
+    if target.contains("windows") {
+        for l in ["shell32", "comctl32", "gdi32"] {
+            println!("cargo:rustc-link-lib={l}");
+        }
+    }
 }

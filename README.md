@@ -41,6 +41,10 @@ streamextract --help
 
 > The link must be a **direct download link** served by a host that supports HTTP `Range` requests (checked up front — the tool fails immediately with a clear message if not). Web-page share links (e.g. Google Drive, MEGA) are not direct file servers and will not work.
 
+### GUI (Windows)
+
+Double-clicking `streamextract-windows-x86_64.exe` with no arguments opens a small window: paste a link (the file name and size are detected and shown immediately), confirm the destination folder (pre-filled under Downloads, or pick your own with Browse), optionally adjust advanced options (connections, memory buffer, retries, mode, force), and press Start. Progress, speed, ETA, and the current file are shown live, with a log and Cancel/Open-folder controls. Passing arguments on the command line runs the CLI exactly as before.
+
 ## Features
 
 - **No double disk usage for ZIP and stream modes** — the archive is never stored on disk; only extracted files are written.
@@ -48,6 +52,7 @@ streamextract --help
 - **Fault-tolerant** — a dropped connection retries the affected piece (configurable) before the extractor ever sees a gap.
 - **Resumable where the format allows it** — ZIP entries are verified (size + CRC32) and skipped on re-run; download mode keeps a resume bitmap.
 - **Single-file binaries** — Windows builds include a statically linked libarchive for RAR/7z; ZIP needs no external tools anywhere.
+- **Optional GUI on Windows** — double-click to open, paste link, choose folder, Start.
 - **Live terminal dashboard** — filename, progress bar, speed (current/average), ETA, elapsed time, and current file — with a plain single-line fallback when output is piped.
 
 ## How it works

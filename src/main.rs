@@ -33,6 +33,9 @@ const MIB: u64 = 1024 * 1024;
 #[cfg(embedded_libarchive)]
 mod embedded;
 
+#[cfg(windows)]
+mod gui;
+
 #[derive(Clone, Debug)]
 struct Opts {
     url: String,
@@ -76,6 +79,11 @@ BASIC USE (this is all most people need):
 
     If it stops (internet cut, server gone), run the EXACT SAME
     command again to continue. Finished files are checked and kept.
+
+    On Windows, double-clicking the .exe with no arguments opens a
+    small window instead: paste the link, check the destination
+    folder, press Start. All options from this help are available
+    there under "Advanced options".
 
     The link must be a DIRECT download link from a server that allows
     resuming. Mega / Google Drive share-page links will not work.
@@ -1708,6 +1716,14 @@ fn extract_with_external_tool(archive: &Path, dest: &Path) -> Result<(), String>
 // ----------------------------------------------------------------- main ---
 
 fn main() {
+    // No arguments on Windows (e.g. double-click): open the GUI.
+    // With arguments (terminal use, or the GUI's own child process):
+    // run the CLI exactly as before.
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        gui::run();
+        return;
+    }
     let opts = parse_args();
     if let Err(e) = run(&opts) {
         eprintln!("error: {e}");
