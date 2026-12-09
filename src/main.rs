@@ -1050,6 +1050,19 @@ fn on_path(prog: &str) -> bool {
     false
 }
 
+fn is_rar_magic(b: &[u8]) -> bool {
+    b.starts_with(b"Rar!\x1a\x07")
+}
+fn is_7z_magic(b: &[u8]) -> bool {
+    b.starts_with(b"7z\xbc\xaf\x27\x1c")
+}
+fn peek_magic(agent: &Agent, url: &str, total: u64, retries: u32) -> Vec<u8> {
+    if total == 0 {
+        return Vec::new();
+    }
+    read_range(agent, url, 0, total.min(8) as usize, total, retries).unwrap_or_default()
+}
+
 fn stream_candidates(dest: &Path) -> Vec<Vec<String>> {
     vec![
         vec![
@@ -1089,6 +1102,39 @@ fn run_stream_attempt(
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", cmd[0]))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
+    let stop_progress = std::sync::Arc::new(AtomicBool::new(false));
+    let progress_handle = {
+        let stop_progress = stop_progress.clone();
+        let counter = counter.clone();
+        std::thread::spawn(move || {
+            let mut last_bytes = 0u64;
+            let mut last_t = Instant::now();
+            while !stop_progress.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop_progress.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = counter.load(Ordering::Relaxed);
+                let dt = last_t.elapsed().as_secs_f64().max(0.001);
+                let rate = now.saturating_sub(last_bytes) as f64 / dt / MIB as f64;
+                last_bytes = now;
+                last_t = Instant::now();
+                let pct = if total > 0 {
+                    now as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                eprint!(
+                    "\rstream: downloaded {:.2}/{:.2} GiB ({:.1}%)  {:.1} MiB/s   ",
+                    now as f64 / 1073741824.0,
+                    total as f64 / 1073741824.0,
+                    pct,
+                    rate
+                );
+                let _ = io::stderr().flush();
+            }
+        })
+    };
     let total_chunks = total.div_ceil(STREAM_CHUNK);
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Result<Vec<u8>, String>)>(
         opts.prefetch_chunks.max(1),
@@ -1144,6 +1190,9 @@ fn run_stream_attempt(
         drop(reader);
         result
     });
+    stop_progress.store(true, Ordering::Relaxed);
+    let _ = progress_handle.join();
+    eprintln!();
     drop(stdin); // EOF for the extractor, before waiting on it
     let status = child.wait().map_err(|e| format!("wait {}: {e}", cmd[0]))?;
     copy_result?;
@@ -1155,6 +1204,26 @@ fn run_stream_attempt(
 }
 
 fn run_stream(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
+    // RAR/7z streaming needs bsdtar's reader. Plain tar (GNU tar, and
+    // Windows' built-in tar.exe) cannot unpack these from a stream and
+    // fails cryptically (e.g. "Header CRC error"). Fail fast -- or, if
+    // 7-Zip is installed, fall back to download mode, where 7z works on
+    // the seekable temp file.
+    let magic = peek_magic(agent, &opts.url, total, opts.retries);
+    if (is_rar_magic(&magic) || is_7z_magic(&magic)) && !on_path("bsdtar") {
+        if on_path("7z") {
+            eprintln!(
+                "note: this needs bsdtar (or 7-Zip) to stream; 7-Zip found,                  switching to download mode (archive saved to a temp file first, then extracted)"
+            );
+            return run_download(agent, opts, total);
+        }
+        return Err(
+            "This is a RAR/7z file, but no suitable unpacker was found on PATH.\n\
+             Windows' built-in tar and GNU tar cannot unpack RAR from a stream.\n\
+             Fix: install bsdtar (libarchive) or 7-Zip, then run the same command again."
+                .into(),
+        );
+    }
     std::fs::create_dir_all(&opts.dest).map_err(|e| e.to_string())?;
     let candidates: Vec<Vec<String>> = stream_candidates(&opts.dest)
         .into_iter()
@@ -1181,7 +1250,11 @@ fn run_stream(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
             }
             Err(e) => {
                 eprintln!("stream attempt with {} failed: {e}", cmd[0]);
-                last_err = e;
+                last_err = if is_rar_magic(&magic) && cmd[0] == "tar" {
+                    format!("{e} -- hint: 'tar' likely cannot stream RAR; install bsdtar or 7-Zip")
+                } else {
+                    e
+                };
             }
         }
     }
@@ -1275,8 +1348,44 @@ fn run_download(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
     let already: usize = done.iter().filter(|d| **d).count();
     eprintln!("{} of {} chunks already present", already, n_chunks);
     let queue: Mutex<VecDeque<usize>> = Mutex::new((0..n_chunks).filter(|&i| !done[i]).collect());
-    let downloaded = AtomicU64::new(0);
-    let finished = AtomicUsize::new(already);
+    let downloaded = std::sync::Arc::new(AtomicU64::new(0));
+    let finished = std::sync::Arc::new(AtomicUsize::new(already));
+    let stop_progress = std::sync::Arc::new(AtomicBool::new(false));
+    let progress_handle = {
+        let downloaded = downloaded.clone();
+        let finished = finished.clone();
+        let stop_progress = stop_progress.clone();
+        std::thread::spawn(move || {
+            let mut last_bytes = 0u64;
+            let mut last_t = Instant::now();
+            while !stop_progress.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop_progress.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = downloaded.load(Ordering::Relaxed);
+                let dt = last_t.elapsed().as_secs_f64().max(0.001);
+                let rate = now.saturating_sub(last_bytes) as f64 / dt / MIB as f64;
+                last_bytes = now;
+                last_t = Instant::now();
+                let pct = if total > 0 {
+                    now as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                eprint!(
+                    "\rdownload: {}/{} pieces, {:.2}/{:.2} GiB ({:.1}%)  {:.1} MiB/s   ",
+                    finished.load(Ordering::Relaxed),
+                    n_chunks,
+                    now as f64 / 1073741824.0,
+                    total as f64 / 1073741824.0,
+                    pct,
+                    rate
+                );
+                let _ = io::stderr().flush();
+            }
+        })
+    };
 
     std::thread::scope(|scope| {
         for _ in 0..opts.jobs {
@@ -1310,6 +1419,9 @@ fn run_download(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
             });
         }
     });
+    stop_progress.store(true, Ordering::Relaxed);
+    let _ = progress_handle.join();
+    eprintln!();
     let st = state.lock().unwrap().clone();
     if st.iter().all(|d| *d)
         && std::fs::metadata(&archive_path)
@@ -1398,12 +1510,19 @@ fn run(opts: &Opts) -> Result<(), String> {
             if total == 0 {
                 Mode::Download
             } else {
-                match read_range(&agent, &opts.url, 0, 4, total, opts.retries) {
-                    Ok(b) if &b == b"PK\x03\x04" || &b == b"PK\x05\x06" || &b == b"PK\x07\x08" => {
+                match read_range(&agent, &opts.url, 0, 8, total, opts.retries) {
+                    Ok(b)
+                        if b.starts_with(b"PK\x03\x04")
+                            || b.starts_with(b"PK\x05\x06")
+                            || b.starts_with(b"PK\x07\x08") =>
+                    {
                         Mode::Zip
                     }
-                    // Non-ZIP: stream through bsdtar/tar if available (no double
-                    // disk); download-to-temp only as a last resort.
+                    // RAR/7z: stream only via bsdtar; run_stream reroutes to
+                    // 7-Zip download mode or fails clearly otherwise.
+                    Ok(b) if is_rar_magic(&b) || is_7z_magic(&b) => Mode::Stream,
+                    // Everything else: stream through bsdtar/tar if available
+                    // (no double disk); download-to-temp only as a last resort.
                     _ if on_path("bsdtar") || on_path("tar") => Mode::Stream,
                     _ => Mode::Download,
                 }
@@ -1550,6 +1669,16 @@ mod tests {
         assert!(safe_join(dest, "/abs/path").is_err());
         assert!(safe_join(dest, "ok/nested/file.txt").is_ok());
         assert!(safe_join(dest, "./ok.txt").is_ok());
+    }
+
+    #[test]
+    fn magic_detection() {
+        assert!(is_rar_magic(b"Rar!\x1a\x07\x01\x00rest"));
+        assert!(is_rar_magic(b"Rar!\x1a\x07\x00rest")); // RAR4 signature prefix
+        assert!(!is_rar_magic(b"PK\x03\x04rest"));
+        assert!(!is_rar_magic(b"Ra"));
+        assert!(is_7z_magic(b"7z\xbc\xaf\x27\x1crest"));
+        assert!(!is_7z_magic(b"Rar!\x1a\x07\x01\x00"));
     }
 
     #[test]
