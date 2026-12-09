@@ -11,9 +11,9 @@
 //! keep using the system tar/bsdtar (which the caller prefers anyway).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{Opts, PrefetchReader, STREAM_CHUNK};
@@ -54,6 +54,20 @@ extern "C" {
     fn archive_entry_filetype(e: *const ArchiveEntry) -> u32;
     fn archive_entry_size(e: *const ArchiveEntry) -> i64;
     fn archive_entry_is_encrypted(e: *const ArchiveEntry) -> c_int;
+}
+
+pub struct EmbeddedUi {
+    current: std::sync::Mutex<String>,
+    files_done: std::sync::atomic::AtomicUsize,
+}
+
+impl EmbeddedUi {
+    fn new() -> Self {
+        Self {
+            current: std::sync::Mutex::new("starting...".to_string()),
+            files_done: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
 }
 
 struct Client {
@@ -121,38 +135,35 @@ pub fn run_embedded_stream(
         opts.prefetch_chunks.max(1),
     );
     let next_chunk = AtomicU64::new(0);
-    let stop_progress = Arc::new(AtomicBool::new(false));
-    let progress_handle = {
-        let stop_progress = stop_progress.clone();
-        let counter = counter.clone();
-        std::thread::spawn(move || {
-            let mut last_bytes = 0u64;
-            let mut last_t = std::time::Instant::now();
-            while !stop_progress.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if stop_progress.load(Ordering::Relaxed) {
-                    break;
-                }
-                let now = counter.load(Ordering::Relaxed);
-                let dt = last_t.elapsed().as_secs_f64().max(0.001);
-                let rate = now.saturating_sub(last_bytes) as f64 / dt / super::MIB as f64;
-                last_bytes = now;
-                last_t = std::time::Instant::now();
-                let pct = if total > 0 {
-                    now as f64 * 100.0 / total as f64
+    let ui = Arc::new(EmbeddedUi::new());
+    let (stop_progress, progress_handle) = {
+        let ui = ui.clone();
+        super::spawn_progress(
+            format!(
+                "{}  {:.2} GiB  [stream \u{b7} built-in]",
+                super::archive_label(opts),
+                total as f64 / 1073741824.0
+            ),
+            counter.clone(),
+            total,
+            Arc::new(move || {
+                let cur = ui.current.lock().unwrap().clone();
+                let cur = if cur.chars().count() > 64 {
+                    format!(
+                        "\u{2026}{}",
+                        cur.chars()
+                            .skip(cur.chars().count() - 63)
+                            .collect::<String>()
+                    )
                 } else {
-                    0.0
+                    cur
                 };
-                eprint!(
-                    "\rstream (built-in): downloaded {:.2}/{:.2} GiB ({:.1}%)  {:.1} MiB/s   ",
-                    now as f64 / 1073741824.0,
-                    total as f64 / 1073741824.0,
-                    pct,
-                    rate
-                );
-                let _ = io::stderr().flush();
-            }
-        })
+                format!(
+                    "current: {cur}   files done: {}",
+                    ui.files_done.load(Ordering::Relaxed)
+                )
+            }),
+        )
     };
     let result: Result<(), String> = std::thread::scope(|scope| {
         for _ in 0..opts.jobs.max(1) {
@@ -185,7 +196,7 @@ pub fn run_embedded_stream(
             buf: vec![0u8; 256 * 1024],
             scratch: vec![0u8; 64 * 1024],
         };
-        decode(&mut client, &opts.dest)
+        decode(&mut client, &opts.dest, &ui)
     });
     stop_progress.store(true, Ordering::Relaxed);
     let _ = progress_handle.join();
@@ -193,7 +204,7 @@ pub fn run_embedded_stream(
     result
 }
 
-fn decode(client: &mut Client, dest: &Path) -> Result<(), String> {
+fn decode(client: &mut Client, dest: &Path, ui: &EmbeddedUi) -> Result<(), String> {
     unsafe {
         let a = archive_read_new();
         if a.is_null() {
@@ -244,6 +255,7 @@ fn decode(client: &mut Client, dest: &Path) -> Result<(), String> {
                 continue;
             }
             let name = CStr::from_ptr(path_ptr).to_string_lossy().into_owned();
+            *ui.current.lock().unwrap() = name.clone();
             let ftype = archive_entry_filetype(entry);
             let expected = archive_entry_size(entry);
             let out_path = match super::safe_join(dest, &name) {
@@ -310,6 +322,7 @@ fn decode(client: &mut Client, dest: &Path) -> Result<(), String> {
                     )),
                 );
             }
+            ui.files_done.fetch_add(1, Ordering::Relaxed);
         }
         finish(a, Ok(()))
     }

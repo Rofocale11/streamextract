@@ -43,6 +43,7 @@ struct Opts {
     mode: Mode,
     force: bool,
     prefetch_chunks: usize,
+    archive_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +65,10 @@ BASIC USE (this is all most people need):
 
     Example:
     streamextract "https://example.com/game.zip" ./game
+
+    A live progress dashboard shows how much is downloaded, the
+    speed, the time remaining, and (where known) the file being
+    unpacked right now.
 
     It downloads piece by piece, unpacks each piece straight into
     <folder>, and throws the downloaded piece away. You only need
@@ -159,6 +164,7 @@ fn parse_args() -> Opts {
         mode: Mode::Auto,
         force: false,
         prefetch_chunks: 32,
+        archive_name: None,
     };
     let mut i = 2;
     while i < args.len() {
@@ -926,6 +932,140 @@ fn extract_entry_body(
     Ok(true)
 }
 
+fn archive_label(opts: &Opts) -> String {
+    opts.archive_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "archive".to_string())
+}
+
+fn fmt_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn truncate_line(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max - 1).collect();
+        t.push('\u{2026}');
+        t
+    }
+}
+
+/// Live progress display. On a real terminal this is a small
+/// 4-line dashboard redrawn in place; when stderr is piped/logged it
+/// degrades to the classic single updating line. `extra` supplies the
+/// mode-specific fourth line (files done / current file / chunks).
+fn spawn_progress<F>(
+    header: String,
+    counter: std::sync::Arc<AtomicU64>,
+    total: u64,
+    extra: std::sync::Arc<F>,
+) -> (std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
+    use std::io::IsTerminal;
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let handle = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let tty = io::stderr().is_terminal();
+            let started = Instant::now();
+            let mut last_bytes = 0u64;
+            let mut last_t = Instant::now();
+            let mut ema_rate = 0.0f64;
+            let mut first = true;
+            while !stop.load(Ordering::Relaxed) {
+                let now = counter.load(Ordering::Relaxed);
+                let dt = last_t.elapsed().as_secs_f64().max(0.001);
+                let inst = now.saturating_sub(last_bytes) as f64 / dt / MIB as f64;
+                ema_rate = if first {
+                    inst
+                } else {
+                    ema_rate * 0.6 + inst * 0.4
+                };
+                last_bytes = now;
+                last_t = Instant::now();
+                let elapsed = started.elapsed().as_secs();
+                let avg = if elapsed > 0 {
+                    now as f64 / elapsed as f64 / MIB as f64
+                } else {
+                    0.0
+                };
+                let eta = if avg > 0.05 && total > now {
+                    fmt_duration(((total - now) as f64 / (avg * MIB as f64)) as u64)
+                } else {
+                    "\u{2014}".to_string()
+                };
+                let pct = if total > 0 {
+                    now as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                let filled = ((pct / 100.0) * 36.0).round() as usize;
+                let filled = filled.min(36);
+                let bar = format!(
+                    "{}{}",
+                    "\u{2588}".repeat(filled),
+                    "\u{2591}".repeat(36 - filled)
+                );
+                let extra_line = extra();
+                if tty {
+                    if !first {
+                        eprint!("\x1b[3A");
+                    }
+                    let lines = [
+                        truncate_line(&header, 110),
+                        format!(
+                            "[{bar}] {:.1}%  {:.2}/{:.2} GiB",
+                            pct,
+                            now as f64 / 1073741824.0,
+                            total as f64 / 1073741824.0
+                        ),
+                        format!(
+                            "speed {:.1} MiB/s (avg {:.1})   ETA {}   elapsed {}",
+                            ema_rate,
+                            avg,
+                            eta,
+                            fmt_duration(elapsed)
+                        ),
+                        truncate_line(&extra_line, 110),
+                    ];
+                    for (i, l) in lines.iter().enumerate() {
+                        eprint!("\r\x1b[2K{l}");
+                        if i < lines.len() - 1 {
+                            eprint!("\r\n");
+                        }
+                    }
+                } else {
+                    eprint!(
+                        "\r[{bar}] {:.1}% {:.2}/{:.2} GiB {:.1} MiB/s ETA {} | {}   ",
+                        pct,
+                        now as f64 / 1073741824.0,
+                        total as f64 / 1073741824.0,
+                        ema_rate,
+                        eta,
+                        truncate_line(&extra_line, 70)
+                    );
+                }
+                let _ = io::stderr().flush();
+                first = false;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            eprintln!();
+        })
+    };
+    (stop, handle)
+}
+
 fn run_zip(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
     let started = Instant::now();
     eprintln!("fetching central directory...");
@@ -951,40 +1091,28 @@ fn run_zip(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
     let skipped = std::sync::Arc::new(AtomicUsize::new(0));
     let downloaded = std::sync::Arc::new(AtomicU64::new(0));
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let stop_progress = std::sync::Arc::new(AtomicBool::new(false));
-    let progress_handle = {
-        let downloaded = downloaded.clone();
+    let (stop_progress, progress_handle) = {
         let done = done.clone();
         let skipped = skipped.clone();
-        let stop_progress = stop_progress.clone();
         let n = files.len();
-        std::thread::spawn(move || {
-            let mut last_bytes = 0u64;
-            let mut last_t = Instant::now();
-            while !stop_progress.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if stop_progress.load(Ordering::Relaxed) {
-                    break;
-                }
-                let now = downloaded.load(Ordering::Relaxed);
-                let dt = last_t.elapsed().as_secs_f64().max(0.001);
-                let rate = (now.saturating_sub(last_bytes)) as f64 / dt / MIB as f64;
-                last_bytes = now;
-                last_t = Instant::now();
-                eprint!(
-                    "\r[{}/{} files ({} skipped)] {:.2}/{:.2} GiB compressed  {:.1} MiB/s   ",
+        spawn_progress(
+            format!(
+                "{}  {:.2} GiB compressed  [zip]",
+                archive_label(opts),
+                total_comp as f64 / 1073741824.0
+            ),
+            downloaded.clone(),
+            total_comp,
+            std::sync::Arc::new(move || {
+                format!(
+                    "files: {}/{} done ({} skipped)",
                     done.load(Ordering::Relaxed) + skipped.load(Ordering::Relaxed),
                     n,
-                    skipped.load(Ordering::Relaxed),
-                    now as f64 / 1073741824.0,
-                    total_comp as f64 / 1073741824.0,
-                    rate
-                );
-                let _ = io::stderr().flush();
-            }
-        })
+                    skipped.load(Ordering::Relaxed)
+                )
+            }),
+        )
     };
-    let _ = &progress_handle;
 
     std::thread::scope(|scope| {
         for _ in 0..opts.jobs.min(files.len().max(1)) {
@@ -1198,38 +1326,22 @@ fn run_stream_attempt(
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", cmd[0]))?;
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let stop_progress = std::sync::Arc::new(AtomicBool::new(false));
-    let progress_handle = {
-        let stop_progress = stop_progress.clone();
-        let counter = counter.clone();
-        std::thread::spawn(move || {
-            let mut last_bytes = 0u64;
-            let mut last_t = Instant::now();
-            while !stop_progress.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if stop_progress.load(Ordering::Relaxed) {
-                    break;
-                }
-                let now = counter.load(Ordering::Relaxed);
-                let dt = last_t.elapsed().as_secs_f64().max(0.001);
-                let rate = now.saturating_sub(last_bytes) as f64 / dt / MIB as f64;
-                last_bytes = now;
-                last_t = Instant::now();
-                let pct = if total > 0 {
-                    now as f64 * 100.0 / total as f64
-                } else {
-                    0.0
-                };
-                eprint!(
-                    "\rstream: downloaded {:.2}/{:.2} GiB ({:.1}%)  {:.1} MiB/s   ",
-                    now as f64 / 1073741824.0,
-                    total as f64 / 1073741824.0,
-                    pct,
-                    rate
-                );
-                let _ = io::stderr().flush();
-            }
-        })
+    let (stop_progress, progress_handle) = {
+        let prog = prog_stem(&cmd[0]);
+        spawn_progress(
+            format!(
+                "{}  {:.2} GiB  [stream \u{b7} {}]",
+                archive_label(opts),
+                total as f64 / 1073741824.0,
+                prog
+            ),
+            counter.clone(),
+            total,
+            {
+                let prog = prog.clone();
+                std::sync::Arc::new(move || format!("unpacking via {prog}"))
+            },
+        )
     };
     let total_chunks = total.div_ceil(STREAM_CHUNK);
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Result<Vec<u8>, String>)>(
@@ -1463,41 +1575,25 @@ fn run_download(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
     let queue: Mutex<VecDeque<usize>> = Mutex::new((0..n_chunks).filter(|&i| !done[i]).collect());
     let downloaded = std::sync::Arc::new(AtomicU64::new(0));
     let finished = std::sync::Arc::new(AtomicUsize::new(already));
-    let stop_progress = std::sync::Arc::new(AtomicBool::new(false));
-    let progress_handle = {
-        let downloaded = downloaded.clone();
+    let (stop_progress, progress_handle) = {
         let finished = finished.clone();
-        let stop_progress = stop_progress.clone();
-        std::thread::spawn(move || {
-            let mut last_bytes = 0u64;
-            let mut last_t = Instant::now();
-            while !stop_progress.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if stop_progress.load(Ordering::Relaxed) {
-                    break;
-                }
-                let now = downloaded.load(Ordering::Relaxed);
-                let dt = last_t.elapsed().as_secs_f64().max(0.001);
-                let rate = now.saturating_sub(last_bytes) as f64 / dt / MIB as f64;
-                last_bytes = now;
-                last_t = Instant::now();
-                let pct = if total > 0 {
-                    now as f64 * 100.0 / total as f64
-                } else {
-                    0.0
-                };
-                eprint!(
-                    "\rdownload: {}/{} pieces, {:.2}/{:.2} GiB ({:.1}%)  {:.1} MiB/s   ",
+        spawn_progress(
+            format!(
+                "{}  {:.2} GiB  [download -> {}]",
+                archive_label(opts),
+                total as f64 / 1073741824.0,
+                archive_path.display()
+            ),
+            downloaded.clone(),
+            total,
+            std::sync::Arc::new(move || {
+                format!(
+                    "pieces: {}/{} stored (resumable)",
                     finished.load(Ordering::Relaxed),
-                    n_chunks,
-                    now as f64 / 1073741824.0,
-                    total as f64 / 1073741824.0,
-                    pct,
-                    rate
-                );
-                let _ = io::stderr().flush();
-            }
-        })
+                    n_chunks
+                )
+            }),
+        )
     };
 
     std::thread::scope(|scope| {
@@ -1620,6 +1716,9 @@ fn run(opts: &Opts) -> Result<(), String> {
     if let Some(name) = &archive_name {
         eprintln!("archive: {name}");
     }
+    let mut opts_owned = opts.clone();
+    opts_owned.archive_name = archive_name.clone();
+    let opts = &opts_owned;
 
     let mode = match opts.mode {
         Mode::Auto => {
