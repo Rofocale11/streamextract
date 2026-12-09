@@ -1,0 +1,18 @@
+[package]
+name = "streamextract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Stream-extract a remote ZIP over HTTP Range requests: no double disk usage, resumable per file"
+license = "MIT"
+
+[dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

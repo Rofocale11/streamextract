@@ -1,0 +1,14 @@
+/target/
+/dist/
+
+# Runtime artifacts produced next to extraction destinations
+*.partial-archive
+*.partial-archive.bitmap
+*.partial-archive.meta
+*.part-streamextract
+
+# Editor/OS noise
+*.swp
+.DS_Store
+.idea/
+.vscode/
