@@ -1,0 +1,100 @@
+name: Build release binaries
+
+# Runs on version tags (v*) and manually from the Actions tab.
+# Publishes a GitHub Release with ready-to-download binaries:
+#   streamextract-linux-x86_64          (static musl)
+#   streamextract-windows-x86_64.exe    (with built-in libarchive for RAR/7z)
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl C compiler (for ring)
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install Rust (stable, musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build (release, static musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Stage artifact
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/streamextract dist/streamextract-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/streamextract-linux-x86_64
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable, windows-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW gcc (MSYS2)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+      - name: Build (release, MinGW — links vendored libarchive.a)
+        shell: msys2 {0}
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/streamextract.exe dist/streamextract-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/streamextract-windows-x86_64.exe
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect binaries + checksums
+        run: |
+          mkdir -p dist
+          find artifacts -type f -exec cp {} dist/ \;
+          cd dist && sha256sum streamextract-linux-x86_64 streamextract-windows-x86_64.exe > SHA256SUMS.txt
+          ls -lh
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+            gh release view "$TAG" >/dev/null 2>&1 || \
+              gh release create "$TAG" dist/* \
+                --title "streamextract $TAG" \
+                --notes "Ready-to-run binaries. See README.md in the repo for usage (--help in the binary explains everything).
+
+          - streamextract-linux-x86_64 (static Linux x86_64)
+          - streamextract-windows-x86_64.exe (Windows x86_64, built-in libarchive for RAR/7z)
+          - SHA256SUMS.txt" \
+                --target "$GITHUB_SHA"
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            TAG="build-$GITHUB_RUN_NUMBER"
+            gh release create "$TAG" dist/* \
+              --title "manual build $TAG" \
+              --notes "Manual workflow run (not a version tag)." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
