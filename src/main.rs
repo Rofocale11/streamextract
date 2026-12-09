@@ -303,7 +303,63 @@ fn header_u64(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<u64
 
 /// Probe total size and Range support. Prefers a 1-byte ranged GET because
 /// HEAD is mishandled by many file hosts.
-fn probe(agent: &Agent, url: &str, retries: u32) -> Result<(u64, String), String> {
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn filename_from_disposition(value: &str) -> Option<String> {
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("filename*=") {
+            // RFC 5987: charset'lang'percent-encoded -- take the last segment.
+            let encoded = v.rsplit('\'').next().unwrap_or(v);
+            let name = percent_decode(encoded.trim().trim_matches('"'));
+            if !name.is_empty() {
+                return Some(name);
+            }
+        } else if let Some(v) = part.strip_prefix("filename=") {
+            let name = v.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn filename_from_url(url: &str) -> Option<String> {
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    let seg = no_query.rsplit('/').next().unwrap_or("");
+    if seg.contains('.') && !seg.is_empty() {
+        Some(percent_decode(seg))
+    } else {
+        None
+    }
+}
+
+fn response_filename(resp: &ureq::http::Response<ureq::Body>, url: &str) -> Option<String> {
+    resp.headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .and_then(filename_from_disposition)
+        .or_else(|| filename_from_url(url))
+}
+
+fn probe(agent: &Agent, url: &str, retries: u32) -> Result<(u64, Option<String>), String> {
     // Try Content-Range from a bytes=0-0 request.
     let mut last_err = String::new();
     for attempt in 0..=retries.min(2) {
@@ -319,7 +375,8 @@ fn probe(agent: &Agent, url: &str, retries: u32) -> Result<(u64, String), String
                             if let Some(total) =
                                 s.rsplit('/').next().and_then(|t| t.trim().parse().ok())
                             {
-                                return Ok((total, "bytes".into()));
+                                let name = response_filename(&resp, url);
+                                return Ok((total, name));
                             }
                         }
                     }
@@ -351,7 +408,8 @@ fn probe(agent: &Agent, url: &str, retries: u32) -> Result<(u64, String), String
     match agent.head(url).call() {
         Ok(resp) if resp.status().is_success() => {
             if let Some(n) = header_u64(&resp, "content-length") {
-                return Ok((n, "unproven".into()));
+                let name = response_filename(&resp, url);
+                return Ok((n, name));
             }
             Err(format!(
                 "could not determine remote size ({last_err}); HEAD gave no Content-Length"
@@ -1554,11 +1612,14 @@ fn main() {
 
 fn run(opts: &Opts) -> Result<(), String> {
     let agent = new_agent();
-    let (total, _accept) = probe(&agent, &opts.url, opts.retries)?;
+    let (total, archive_name) = probe(&agent, &opts.url, opts.retries)?;
     eprintln!(
         "remote size: {:.2} GiB; server supports Range",
         total as f64 / 1073741824.0
     );
+    if let Some(name) = &archive_name {
+        eprintln!("archive: {name}");
+    }
 
     let mode = match opts.mode {
         Mode::Auto => {
@@ -1734,6 +1795,27 @@ mod tests {
         assert!(!is_rar_magic(b"Ra"));
         assert!(is_7z_magic(b"7z\xbc\xaf\x27\x1crest"));
         assert!(!is_7z_magic(b"Rar!\x1a\x07\x01\x00"));
+    }
+
+    #[test]
+    fn filename_detection() {
+        assert_eq!(
+            filename_from_disposition("attachment; filename=\"game.rar\"").as_deref(),
+            Some("game.rar")
+        );
+        assert_eq!(
+            filename_from_disposition("attachment; filename*=UTF-8''My%20Game.zip").as_deref(),
+            Some("My Game.zip")
+        );
+        assert_eq!(
+            filename_from_url("https://example.com/a/b/file%20name.7z?token=x").as_deref(),
+            Some("file name.7z")
+        );
+        // CDN-style opaque id path carries no filename.
+        assert_eq!(
+            filename_from_url("https://ts.example/d/ck7nob6r1bcv?v=abc"),
+            None
+        );
     }
 
     #[test]
