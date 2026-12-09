@@ -1031,7 +1031,40 @@ impl Read for PrefetchReader {
     }
 }
 
+fn beside_exe(prog: &str) -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let base = dir.join(prog);
+    if base.is_file() {
+        return Some(base);
+    }
+    for ext in ["exe", "cmd", "bat"] {
+        let cand = base.with_extension(ext);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolve a tool name: prefer a copy sitting next to streamextract.exe
+/// (portable folder), otherwise leave the bare name for PATH lookup.
+fn resolved_prog(prog: &str) -> String {
+    beside_exe(prog)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| prog.to_string())
+}
+
+fn prog_stem(cmd0: &str) -> String {
+    Path::new(cmd0)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cmd0.to_string())
+}
+
 fn on_path(prog: &str) -> bool {
+    if beside_exe(prog).is_some() {
+        return true;
+    }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
@@ -1066,14 +1099,14 @@ fn peek_magic(agent: &Agent, url: &str, total: u64, retries: u32) -> Vec<u8> {
 fn stream_candidates(dest: &Path) -> Vec<Vec<String>> {
     vec![
         vec![
-            "bsdtar".into(),
+            resolved_prog("bsdtar"),
             "-xf".into(),
             "-".into(),
             "-C".into(),
             dest.display().to_string(),
         ],
         vec![
-            "tar".into(),
+            resolved_prog("tar"),
             "-xf".into(),
             "-".into(),
             "-C".into(),
@@ -1250,7 +1283,7 @@ fn run_stream(agent: &Agent, opts: &Opts, total: u64) -> Result<(), String> {
             }
             Err(e) => {
                 eprintln!("stream attempt with {} failed: {e}", cmd[0]);
-                last_err = if is_rar_magic(&magic) && cmd[0] == "tar" {
+                last_err = if is_rar_magic(&magic) && prog_stem(&cmd[0]) == "tar" {
                     format!("{e} -- hint: 'tar' likely cannot stream RAR; install bsdtar or 7-Zip")
                 } else {
                     e
@@ -1446,27 +1479,27 @@ fn extract_with_external_tool(archive: &Path, dest: &Path) -> Result<(), String>
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let candidates: Vec<Vec<String>> = vec![
         vec![
-            "bsdtar".into(),
+            resolved_prog("bsdtar"),
             "-xf".into(),
             archive.display().to_string(),
             "-C".into(),
             dest.display().to_string(),
         ],
         vec![
-            "tar".into(),
+            resolved_prog("tar"),
             "-xf".into(),
             archive.display().to_string(),
             "-C".into(),
             dest.display().to_string(),
         ],
         vec![
-            "7z".into(),
+            resolved_prog("7z"),
             "x".into(),
             archive.display().to_string(),
             format!("-o{}", dest.display()),
         ],
         vec![
-            "unrar".into(),
+            resolved_prog("unrar"),
             "x".into(),
             archive.display().to_string(),
             format!("{}/", dest.display()),
