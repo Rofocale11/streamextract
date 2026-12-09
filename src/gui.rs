@@ -10,7 +10,9 @@
 
 use std::ffi::c_void;
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WS_BORDER: u32 = 0x0080_0000;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
@@ -59,7 +63,7 @@ const CBS_HASSTRINGS: u32 = 0x0100;
 const PBS_SMOOTH: u32 = 0x0001;
 const SW_SHOW: i32 = 5;
 const SW_SHOWNORMAL: i32 = 1;
-const GWLP_USERDATA: i32 = -125;
+const GWLP_USERDATA: i32 = -21; // GWLP_USERDATA (not -125, that's DWLP)
 const IDOK_LOCAL: usize = 101;
 
 const IDC_LINK: usize = 201;
@@ -80,6 +84,8 @@ extern "system" {
     fn FreeConsole() -> i32;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+    fn LoadIconW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+    fn GetDpiForSystem() -> u32;
     fn RegisterClassExW(wnd: *const WNDCLASSEXW) -> u16;
     fn CreateWindowExW(
         style: u32,
@@ -113,7 +119,25 @@ extern "system" {
 }
 
 extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoUninitialize();
     fn InitCommonControlsEx(info: *const INITCOMMONCONTROLSEX) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: u32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u8,
+        out_prec: u8,
+        clip_prec: u8,
+        quality: u8,
+        pitch_family: u8,
+        face: *const u16,
+    ) -> *mut c_void;
     fn SHBrowseForFolderW(info: *mut BROWSEINFOW) -> *mut c_void;
     fn SHGetPathFromIDListW(pidl: *mut c_void, path: *mut u16) -> i32;
     fn ILFree(pidl: *mut c_void);
@@ -182,9 +206,15 @@ enum Msg {
         eta: String,
         extra: String,
     },
-    Detected(Option<String>, u64),
+    Detected(String, Option<String>, u64),
     DetectFailed(String),
     Done(i32),
+}
+
+static DPI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+fn scale(v: i32) -> i32 {
+    (v as i64 * DPI_SCALE.load(Ordering::Relaxed) as i64 / 100) as i32
 }
 
 struct App {
@@ -204,9 +234,12 @@ struct App {
     cancel_btn: HWND,
     open_btn: HWND,
     preset_radios: [HWND; 3],
+    browse_btn: HWND,
+    ready_link: Option<String>,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
     child: Option<std::sync::Arc<std::sync::Mutex<Child>>>,
+    cancelled: bool,
     last_probed: String,
     probe_running: bool,
     dest_dirty: bool,
@@ -246,6 +279,7 @@ fn create(
 ) -> HWND {
     let cls = wide(class);
     let txt = wide(text);
+    let (x, y, w, h) = (scale(x), scale(y), scale(w), scale(h));
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -262,7 +296,30 @@ fn create(
             std::ptr::null_mut(),
         )
     };
-    let font = unsafe { GetStockObject(17) }; // DEFAULT_GUI_FONT
+    let font_name = wide("Segoe UI");
+    let font = unsafe {
+        CreateFontW(
+            -scale(15),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0x22,
+            font_name.as_ptr(),
+        )
+    };
+    let font = if font.is_null() {
+        unsafe { GetStockObject(17) } // DEFAULT_GUI_FONT fallback
+    } else {
+        font
+    };
     unsafe {
         SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
     }
@@ -352,6 +409,18 @@ fn append_log(log: HWND, text: &str) {
     }
 }
 
+fn truncate_middle(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max || max < 5 {
+        return s.to_string();
+    }
+    let head = (max - 1) / 2;
+    let tail = max - 1 - head;
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h}\u{2026}{t}")
+}
+
 impl App {
     fn preset_values(&self, idx: usize) -> Option<(&str, &str, &str)> {
         match idx {
@@ -375,12 +444,12 @@ impl App {
             .copied()
             .unwrap_or("auto");
         let force = unsafe { SendMessageW(self.force, BM_GETCHECK, 0, 0) } == BST_CHECKED;
-        let mut cmd = format!(
-            "streamextract \"{link}\" \"{dest}\" --mode {mode} --jobs {jobs} --prefetch-chunks {prefetch} --retries {retries}"
+        let force_txt = if force { " --force" } else { "" };
+        let cmd = format!(
+            "streamextract \"{}\"\r\n\"{}\"\r\n--mode {mode} --jobs {jobs} --prefetch-chunks {prefetch} --retries {retries}{force_txt}",
+            truncate_middle(link.trim(), 44),
+            truncate_middle(dest.trim(), 48),
         );
-        if force {
-            cmd.push_str(" --force");
-        }
         set_text(self.cmd_preview, &cmd);
     }
 
@@ -409,7 +478,7 @@ impl App {
             let agent = super::new_agent();
             match super::probe(&agent, &link, 2) {
                 Ok((total, name)) => {
-                    let _ = tx.send(Msg::Detected(name, total));
+                    let _ = tx.send(Msg::Detected(link, name, total));
                 }
                 Err(e) => {
                     let _ = tx.send(Msg::DetectFailed(e));
@@ -450,6 +519,7 @@ impl App {
             Err(_) => return,
         };
         let mut cmd = Command::new(exe);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.arg(&link)
             .arg(&dest)
             .args([
@@ -478,27 +548,29 @@ impl App {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let tx1 = self.tx.clone();
-        std::thread::spawn(move || pump_reader(stdout, tx1));
+        let pump_out = std::thread::spawn(move || pump_reader(stdout, tx1));
         let tx2 = self.tx.clone();
-        std::thread::spawn(move || pump_reader(stderr, tx2));
+        let pump_err = std::thread::spawn(move || pump_reader(stderr, tx2));
 
         let child = std::sync::Arc::new(std::sync::Mutex::new(child));
         self.child = Some(child.clone());
+        self.cancelled = false;
         let tx3 = self.tx.clone();
-        std::thread::spawn(move || loop {
-            let done = {
+        std::thread::spawn(move || {
+            let _ = pump_out.join();
+            let _ = pump_err.join();
+            let code = loop {
                 let mut guard = child.lock().unwrap();
                 match guard.try_wait() {
-                    Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
-                    Ok(None) => None,
-                    Err(_) => Some(-1),
+                    Ok(Some(status)) => break status.code().unwrap_or(-1),
+                    Ok(None) => {
+                        drop(guard);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => break -1,
                 }
             };
-            if let Some(code) = done {
-                let _ = tx3.send(Msg::Done(code));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+            let _ = tx3.send(Msg::Done(code));
         });
 
         unsafe {
@@ -512,6 +584,7 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        self.cancelled = true;
         if let Some(child) = &self.child {
             if let Ok(mut guard) = child.lock() {
                 let _ = guard.kill();
@@ -541,7 +614,11 @@ impl App {
                     ),
                 );
             }
-            Msg::Detected(name, total) => {
+            Msg::Detected(link, name, total) => {
+                self.ready_link = Some(link);
+                unsafe {
+                    EnableWindow(self.browse_btn, 1);
+                }
                 self.probe_running = false;
                 let gib = total as f64 / 1073741824.0;
                 let label = match &name {
@@ -563,6 +640,10 @@ impl App {
             }
             Msg::DetectFailed(e) => {
                 self.probe_running = false;
+                self.ready_link = None;
+                unsafe {
+                    EnableWindow(self.browse_btn, 0);
+                }
                 let msg = if e.contains("Range") {
                     "✗ This server doesn't allow resuming downloads — try a direct mirror link."
                 } else {
@@ -583,6 +664,8 @@ impl App {
                     self.status,
                     if code == 0 {
                         "Finished ✓"
+                    } else if self.cancelled {
+                        "Download cancelled."
                     } else if code == -1 {
                         "Stopped."
                     } else {
@@ -634,6 +717,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             0
         }
+        WM_CTLCOLORSTATIC => unsafe { GetStockObject(0) as LRESULT }, // WHITE_BRUSH
         WM_TIMER => {
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
@@ -695,6 +779,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 IDC_LINK => {
                     if code == EN_CHANGE {
+                        let cur = get_text(app.link);
+                        if app.ready_link.as_deref() != Some(cur.as_str()) {
+                            unsafe {
+                                EnableWindow(app.browse_btn, 0);
+                            }
+                        }
                         app.refresh_cmd_preview();
                     }
                 }
@@ -754,6 +844,12 @@ struct CREATESTRUCTW {
 pub fn run() {
     unsafe {
         FreeConsole();
+        // SHBrowseForFolder (new dialog style) requires COM init.
+        CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
+    }
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi > 0 {
+        DPI_SCALE.store(dpi * 100 / 96, Ordering::Relaxed);
     }
     let (tx, rx) = channel::<Msg>();
     let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -785,9 +881,12 @@ pub fn run() {
         cancel_btn: std::ptr::null_mut(),
         open_btn: std::ptr::null_mut(),
         preset_radios: [std::ptr::null_mut(); 3],
+        browse_btn: std::ptr::null_mut(),
+        ready_link: None,
         rx,
         tx,
         child: None,
+        cancelled: false,
         last_probed: String::new(),
         probe_running: false,
         dest_dirty: false,
@@ -795,6 +894,10 @@ pub fn run() {
 
     let class_name = wide("streamextractGui");
     let cursor = unsafe { LoadCursorW(inst, 32512usize as *const u16) };
+    let mut window_icon = unsafe { LoadIconW(inst, 1usize as *const u16) };
+    if window_icon.is_null() {
+        window_icon = unsafe { LoadIconW(inst, 14usize as *const u16) };
+    }
     let wc = WNDCLASSEXW {
         size: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
@@ -802,7 +905,7 @@ pub fn run() {
         cls_extra: 0,
         wnd_extra: 0,
         inst,
-        icon: std::ptr::null_mut(),
+        icon: window_icon,
         cursor,
         background: 6usize as *mut c_void, // COLOR_WINDOW + 1
         menu_name: std::ptr::null(),
@@ -821,10 +924,10 @@ pub fn run() {
             class_name.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            80,
-            60,
-            560,
-            710,
+            scale(80),
+            scale(60),
+            scale(560),
+            scale(734),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             inst,
@@ -851,9 +954,21 @@ pub fn run() {
         start_btn,
         cancel_btn,
         open_btn,
+        browse_btn,
         radios,
     ) = unsafe {
-        let intro = create(hwnd, "STATIC", "Download and extract large archives straight to disk — no temporary copy, no double disk space.", WS_CHILD | WS_VISIBLE, 20, 10, 505, 32, 0, inst);
+        let intro = create(
+            hwnd,
+            "STATIC",
+            "Download and extract large archives straight to disk — no double space.",
+            WS_CHILD | WS_VISIBLE,
+            20,
+            10,
+            505,
+            32,
+            0,
+            inst,
+        );
         let _ = intro;
         create(
             hwnd,
@@ -871,7 +986,7 @@ pub fn run() {
             hwnd,
             "EDIT",
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL,
             20,
             72,
             505,
@@ -907,7 +1022,7 @@ pub fn run() {
             hwnd,
             "EDIT",
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL,
             20,
             152,
             395,
@@ -915,7 +1030,7 @@ pub fn run() {
             IDC_DEST,
             inst,
         );
-        create(
+        let browse_btn = create(
             hwnd,
             "BUTTON",
             "Browse...",
@@ -927,6 +1042,7 @@ pub fn run() {
             IDC_BROWSE,
             inst,
         );
+        EnableWindow(browse_btn, 0); // enabled once a pasted link is verified ready
         create(
             hwnd,
             "STATIC",
@@ -1003,7 +1119,7 @@ pub fn run() {
             hwnd,
             "EDIT",
             "4",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_LEFT,
             175,
             264,
             60,
@@ -1027,7 +1143,7 @@ pub fn run() {
             hwnd,
             "EDIT",
             "256",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_LEFT,
             380,
             264,
             60,
@@ -1051,7 +1167,7 @@ pub fn run() {
             hwnd,
             "EDIT",
             "6",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_LEFT,
             175,
             292,
             60,
@@ -1109,7 +1225,7 @@ pub fn run() {
             20,
             348,
             505,
-            36,
+            60,
             0,
             inst,
         );
@@ -1119,7 +1235,7 @@ pub fn run() {
             "Start download",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             20,
-            390,
+            414,
             180,
             34,
             IDC_START,
@@ -1131,7 +1247,7 @@ pub fn run() {
             "Cancel",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             210,
-            390,
+            414,
             120,
             34,
             IDC_CANCEL,
@@ -1143,7 +1259,7 @@ pub fn run() {
             "Open destination folder",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             340,
-            390,
+            414,
             185,
             34,
             IDC_OPEN,
@@ -1157,7 +1273,7 @@ pub fn run() {
             "",
             WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
             20,
-            436,
+            460,
             505,
             18,
             0,
@@ -1170,7 +1286,7 @@ pub fn run() {
             "Ready.",
             WS_CHILD | WS_VISIBLE,
             20,
-            460,
+            484,
             505,
             20,
             0,
@@ -1189,12 +1305,36 @@ pub fn run() {
                 | ES_AUTOVSCROLL
                 | WS_VSCROLL,
             20,
-            486,
+            510,
             505,
             150,
             0,
             inst,
         );
+        {
+            let log_face = wide("Consolas");
+            let log_font = {
+                CreateFontW(
+                    -scale(16),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0x22,
+                    log_face.as_ptr(),
+                )
+            };
+            if !log_font.is_null() {
+                SendMessageW(log, WM_SETFONT, log_font as WPARAM, 1);
+            }
+        }
         (
             link,
             dest,
@@ -1211,6 +1351,7 @@ pub fn run() {
             start_btn,
             cancel_btn,
             open_btn,
+            browse_btn,
             [r0, r1, r2],
         )
     };
@@ -1231,6 +1372,7 @@ pub fn run() {
     app.cancel_btn = cancel_btn;
     app.open_btn = open_btn;
     app.preset_radios = radios;
+    app.browse_btn = browse_btn;
     app.refresh_cmd_preview();
 
     unsafe {
@@ -1258,5 +1400,8 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         let _ = IDOK_LOCAL;
+    }
+    unsafe {
+        CoUninitialize();
     }
 }
