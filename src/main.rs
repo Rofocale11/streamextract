@@ -1296,6 +1296,15 @@ fn stream_candidates(dest: &Path) -> Vec<Vec<String>> {
             "-C".into(),
             dest.display().to_string(),
         ],
+        // GNU tar does not auto-detect gzip from a pipe (bsdtar and
+        // Windows tar do), so try the gzip flag explicitly before plain.
+        vec![
+            resolved_prog("tar"),
+            "-xzf".into(),
+            "-".into(),
+            "-C".into(),
+            dest.display().to_string(),
+        ],
         vec![
             resolved_prog("tar"),
             "-xf".into(),
